@@ -23,6 +23,7 @@ import type {
     SodaxTokensByChain,
 } from "./types";
 import {
+    SodaxApiError,
     type SodaxRequestOptions,
     applySlippage,
     assertApprovalTx,
@@ -33,6 +34,7 @@ import {
     sodaxRequest,
     txValue,
 } from "./utils";
+import { assertTradeTx, encodeSodaxRecipient } from "./verify";
 
 /**
  * The wallet methods the SODAX tools use.
@@ -172,9 +174,17 @@ async function fetchQuote(
 /**
  * Sends a transaction built by the SODAX API.
  *
- * @returns The transaction hash.
+ * Wallets such as the viem and Lit wallets wait for the receipt and report its status. Wallets that
+ * return without a status (e.g. Safe) leave `confirmed` false.
+ *
+ * @returns The transaction hash and whether the wallet confirmed it onchain.
+ * @throws When the wallet reports a status other than success.
  */
-async function sendTx(wallet: SodaxWallet, tx: SodaxEvmTx, label: string): Promise<string> {
+async function sendTx(
+    wallet: SodaxWallet,
+    tx: SodaxEvmTx,
+    label: string,
+): Promise<{ hash: string; confirmed: boolean }> {
     const result: { hash: string; status?: string } = await wallet.sendTransaction({
         to: tx.to,
         data: tx.data as `0x${string}`,
@@ -183,26 +193,47 @@ async function sendTx(wallet: SodaxWallet, tx: SodaxEvmTx, label: string): Promi
     if (!/^0x[0-9a-fA-F]{64}$/.test(result?.hash ?? "")) {
         throw new Error(`The wallet returned no onchain transaction hash for the ${label} transaction`);
     }
-    if (result.status === "reverted") {
-        throw new Error(`The ${label} transaction ${result.hash} reverted`);
+    if (result.status !== undefined && result.status !== "success") {
+        throw new Error(`The ${label} transaction ${result.hash} reverted (status ${result.status})`);
     }
-    return result.hash;
+    return { hash: result.hash, confirmed: result.status === "success" };
 }
+
+/** Whether a failed `/submit-tx` call may be retried: rate limits, server errors and network errors. */
+function isRetryable(error: unknown): boolean {
+    if (error instanceof SodaxApiError) return error.status === 429 || error.status >= 500;
+    return !(error instanceof SubmitRejectedError);
+}
+
+/** `/submit-tx` answered 200 but did not accept the transaction. */
+class SubmitRejectedError extends Error {}
+
+/** Longest wait honored from a `Retry-After` header. */
+const MAX_RETRY_AFTER_MS = 30_000;
 
 /**
  * Hands a sent intent transaction to SODAX for relaying. The route is idempotent on
- * (txHash, srcChainKey), so it is retried with backoff.
+ * (txHash, srcChainKey), so rate limits (429), server errors (5xx) and network errors are retried
+ * with backoff, honoring `Retry-After`. Other errors, and a 200 answer with `success: false`, fail
+ * at once.
  */
 async function submitTx(options: SodaxActionOptions, body: unknown): Promise<void> {
     const attempts = options.submitAttempts ?? SUBMIT_TX_ATTEMPTS;
     const baseDelayMs = options.submitRetryDelayMs ?? SUBMIT_TX_RETRY_DELAY_MS;
     for (let attempt = 1; ; attempt++) {
         try {
-            await sodaxRequest(options, "/submit-tx", body);
+            const response = await sodaxRequest<{ success?: boolean; message?: string }>(options, "/submit-tx", body);
+            if (response?.success === false) {
+                throw new SubmitRejectedError(
+                    `SODAX API /submit-tx did not accept the transaction: ${response.message ?? "no reason given"}`,
+                );
+            }
             return;
         } catch (error) {
-            if (attempt >= attempts) throw error;
-            await new Promise((resolve) => setTimeout(resolve, baseDelayMs * 2 ** (attempt - 1)));
+            if (attempt >= attempts || !isRetryable(error)) throw error;
+            const retryAfterMs = error instanceof SodaxApiError ? error.retryAfterMs : undefined;
+            const delayMs = Math.min(retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1), MAX_RETRY_AFTER_MS);
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
         }
     }
 }
@@ -331,9 +362,11 @@ export async function trade(options: SodaxActionOptions, wallet: SodaxWallet, ar
         args.destinationAddress ?? (SODAX_EVM_CHAIN_KEY_SET.has(dstChainKey) ? walletAddress : undefined);
     if (!dstAddress) {
         throw new Error(
-            `destinationAddress is required when trading to ${dstChainKey}, because it is not an EVM network`,
+            `destinationAddress is required when trading to ${dstChainKey}, because it is not an EVM network the wallet can receive on`,
         );
     }
+    // Refuses recipients the plugin cannot encode, so their calldata could not be checked.
+    encodeSodaxRecipient(dstChainKey, dstAddress);
 
     const { inputToken, outputToken } = await resolveTokens(
         options,
@@ -377,6 +410,17 @@ export async function trade(options: SodaxActionOptions, wallet: SodaxWallet, ar
         throw new Error("SODAX API did not return the intent and relay data");
     }
     assertIntentMatches(created.intent, intentRequest, SODAX_EVM_CHAIN_KEY_SET.has(dstChainKey));
+    // Decode the calldata: the right contract, input token, amounts, deadline, networks and recipient.
+    const tradeContract = assertTradeTx(created.tx, {
+        srcChainKey,
+        dstChainKey,
+        inputToken: inputToken.address,
+        inputAmount,
+        minOutputAmount,
+        deadline: BigInt(intentRequest.deadline),
+        srcAddress: walletAddress,
+        dstAddress,
+    });
     const expectedValue = isNativeToken(inputToken) ? inputAmount : 0n;
     if (txValue(created.tx) !== expectedValue) {
         throw new Error(
@@ -395,14 +439,28 @@ export async function trade(options: SodaxActionOptions, wallet: SodaxWallet, ar
             ] as const) {
                 if (!tx) continue;
                 assertTxFromWallet(tx, walletAddress, label);
-                assertApprovalTx(tx, inputToken.address, created.tx.to, amount);
-                approvalHashes.push(await sendTx(wallet, tx, label));
+                assertApprovalTx(tx, inputToken.address, tradeContract, amount);
+                approvalHashes.push((await sendTx(wallet, tx, label)).hash);
             }
-            await waitForAllowance(options, wallet, inputToken.address, created.tx.to, inputAmount);
+            await waitForAllowance(options, wallet, inputToken.address, tradeContract, inputAmount);
         }
     }
 
-    const txHash = await sendTx(wallet, created.tx, "trade");
+    const sent = await sendTx(wallet, created.tx, "trade");
+    const txHash = sent.hash;
+    const notRelayed = (reason: string) => ({
+        status: "sent_not_relayed",
+        txHash,
+        approvalTxHashes: approvalHashes,
+        sourceChainKey: srcChainKey,
+        destinationChainKey: dstChainKey,
+        error: reason,
+        message: `The intent transaction ${txHash} was sent on ${srcChainKey}, but it was not handed to SODAX for relaying (${reason}). Do NOT call sodax_trade again for this trade. Check it with sodax_get_trade_status (txHash ${txHash}, sourceChainKey ${srcChainKey}); if it stays not found, the intent can be cancelled on SODAX to recover the funds.`,
+    });
+    if (!sent.confirmed) {
+        // Without a receipt the hash may not be the onchain transaction (e.g. a Safe proposal).
+        return notRelayed("the wallet did not confirm the transaction onchain");
+    }
 
     try {
         await submitTx(options, {
@@ -414,15 +472,7 @@ export async function trade(options: SodaxActionOptions, wallet: SodaxWallet, ar
         });
     } catch (error) {
         // The intent transaction is onchain; never let the agent lose its hash or trade again.
-        return {
-            status: "sent_not_relayed",
-            txHash,
-            approvalTxHashes: approvalHashes,
-            sourceChainKey: srcChainKey,
-            destinationChainKey: dstChainKey,
-            error: error instanceof Error ? error.message : String(error),
-            message: `The intent transaction ${txHash} was sent on ${srcChainKey}, but handing it to SODAX for relaying failed. Do NOT call sodax_trade again for this trade. Check it with sodax_get_trade_status (txHash ${txHash}, sourceChainKey ${srcChainKey}); if it stays not found, the intent can be cancelled on SODAX to recover the funds.`,
-        };
+        return notRelayed(error instanceof Error ? error.message : String(error));
     }
 
     return {
@@ -453,7 +503,7 @@ export async function getTradeStatus(options: SodaxRequestOptions, wallet: Sodax
 
     let message: string;
     if (status === "solved") {
-        message = "The trade was filled on the destination network.";
+        message = "A solver filled the intent; funds on the destination network can take a few minutes to arrive.";
     } else if (status === "failed") {
         message = `The trade failed: ${data.userMessage ?? data.failureReason ?? "no reason given"}.`;
         if (data.intentCancelled !== true) {

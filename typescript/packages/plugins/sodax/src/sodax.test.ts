@@ -1,8 +1,9 @@
-import { encodeFunctionData, erc20Abi } from "viem";
+import { encodeAbiParameters, encodeFunctionData, erc20Abi, parseAbi, parseAbiParameters } from "viem";
 import { type Mock, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getQuoteParametersSchema, getTradeStatusParametersSchema, tradeParametersSchema } from "./parameters";
 import { type SodaxWallet, getQuote, getSupportedTokens, getTradeStatus, trade } from "./sodax.actions";
-import { applySlippage, assertApprovalTx, findToken, getSodaxChainKey } from "./utils";
+import { applySlippage, assertApprovalTx, findToken, getSodaxChainKey, parseRetryAfter } from "./utils";
+import { assertTradeTx, encodeSodaxRecipient } from "./verify";
 
 const BASE_URL = "https://api.sodax.com/v1/swaps";
 const OPTIONS = {
@@ -52,7 +53,79 @@ const INTENT = {
 const approveData = (spender: string, amount: bigint) =>
     encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [spender as `0x${string}`, amount] });
 
-type Route = { status?: number; body: unknown };
+// Calldata fixtures encoded independently of the plugin, with the ABIs of the SODAX SDK.
+const HUB_INTENTS = "0x6382D6ccD780758C5e8A6123c33ee8F4472F96ef";
+const SOLANA_RECIPIENT_BYTES = "0x7e8c088760bfde1dddcf32c17f209b8242ee52aaf131facd88d0ea2c6d0b06f2";
+const ATTACKER = "0x000000000000000000000000000000000000dEaD";
+const fixtureAbi = parseAbi([
+    "function transfer(address token, bytes to, uint256 amount, bytes data) payable",
+    "struct Intent { uint256 intentId; address creator; address inputToken; address outputToken; uint256 inputAmount; uint256 minOutputAmount; uint256 deadline; bool allowPartialFill; uint256 srcChain; uint256 dstChain; bytes srcAddress; bytes dstAddress; address solver; bytes data; }",
+    "function createIntent(Intent intent)",
+]);
+
+type TradeFixture = {
+    token?: string;
+    amount?: bigint;
+    intentAmount?: bigint;
+    minOutputAmount?: bigint;
+    dstChain?: bigint;
+    dstAddress?: string;
+    srcAddress?: string;
+    hubSpender?: string;
+    hubTarget?: string;
+};
+
+function createIntentData(o: TradeFixture & { srcChain?: bigint; inputToken?: string } = {}) {
+    return encodeFunctionData({
+        abi: fixtureAbi,
+        functionName: "createIntent",
+        args: [
+            {
+                intentId: 1n,
+                creator: INTENT.creator as `0x${string}`,
+                inputToken: (o.inputToken ?? INTENT.inputToken) as `0x${string}`,
+                outputToken: INTENT.outputToken as `0x${string}`,
+                inputAmount: o.intentAmount ?? o.amount ?? 10000000n,
+                minOutputAmount: o.minOutputAmount ?? 9893613n,
+                deadline: 1794813264n,
+                allowPartialFill: false,
+                srcChain: o.srcChain ?? 30n,
+                dstChain: o.dstChain ?? 23n,
+                srcAddress: (o.srcAddress ?? WALLET).toLowerCase() as `0x${string}`,
+                dstAddress: (o.dstAddress ?? WALLET).toLowerCase() as `0x${string}`,
+                solver: NATIVE,
+                data: "0x",
+            },
+        ],
+    });
+}
+
+function tradeData(o: TradeFixture = {}) {
+    const amount = o.amount ?? 10000000n;
+    const calls = encodeAbiParameters(parseAbiParameters("(address,uint256,bytes)[]"), [
+        [
+            [INTENT.inputToken as `0x${string}`, 0n, approveData(o.hubSpender ?? HUB_INTENTS, amount)],
+            [(o.hubTarget ?? HUB_INTENTS) as `0x${string}`, 0n, createIntentData(o)],
+        ],
+    ]);
+    return encodeFunctionData({
+        abi: fixtureAbi,
+        functionName: "transfer",
+        args: [(o.token ?? BASE_USDC) as `0x${string}`, INTENT.creator as `0x${string}`, amount, calls],
+    });
+}
+
+const TRADE_DATA = tradeData();
+
+const intentsRoute = (data: string, intent: Record<string, unknown> = INTENT, extra: Record<string, unknown> = {}) => ({
+    body: {
+        tx: { from: WALLET, to: ASSET_MANAGER, value: "0", data, ...extra },
+        intent,
+        relayData: { address: INTENT.creator, payload: "0x1234" },
+    },
+});
+
+type Route = { status?: number; body: unknown; headers?: Record<string, string> };
 
 function mockSodaxApi(routes: Record<string, Route>) {
     return vi.fn(async (url: string, init?: RequestInit) => {
@@ -62,7 +135,12 @@ function mockSodaxApi(routes: Record<string, Route>) {
             return { ok: false, status: 404, text: async () => JSON.stringify({ message: "not found" }) };
         }
         const status = route.status ?? 200;
-        return { ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(route.body) };
+        return {
+            ok: status >= 200 && status < 300,
+            status,
+            headers: new Headers(route.headers ?? {}),
+            text: async () => JSON.stringify(route.body),
+        };
     });
 }
 
@@ -72,13 +150,7 @@ const defaultRoutes = (): Record<string, Route> => ({
     "GET /tokens/solana": { body: SOL_TOKENS },
     "POST /quote": { body: { quotedAmount: "9993549" } },
     "GET /deadline": { body: { deadline: "1794813264" } },
-    "POST /intents": {
-        body: {
-            tx: { from: WALLET, to: ASSET_MANAGER, value: "0", data: "0xc6b4180b" },
-            intent: INTENT,
-            relayData: { address: INTENT.creator, payload: "0x1234" },
-        },
-    },
+    "POST /intents": intentsRoute(TRADE_DATA),
     "POST /allowance/check": { body: { valid: false } },
     "POST /approve": {
         body: { tx: { from: WALLET, to: BASE_USDC, value: "0", data: approveData(ASSET_MANAGER, 10000000n) } },
@@ -176,6 +248,75 @@ describe("SODAX plugin", () => {
             expect(getSodaxChainKey(42161)).toBe("0xa4b1.arbitrum");
             expect(getSodaxChainKey(295)).toBeUndefined();
             expect(getSodaxChainKey(11155111)).toBeUndefined();
+        });
+
+        it("encodes recipients exactly like the SODAX API calldata", () => {
+            // Expected bytes were read from live POST /intents calldata on 2026-11-30.
+            const vectors: Array<[string, string, string]> = [
+                ["solana", SOLANA_RECIPIENT, SOLANA_RECIPIENT_BYTES],
+                ["sui", `0x${"ab".repeat(32)}`, `0x${"ab".repeat(32)}`],
+                [
+                    "stellar",
+                    "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+                    "0x0000001200000000000000003b9911380efe988ba0a8900eb1cfe44f366f7dbe946bed077240f7f624df15c5",
+                ],
+                ["near", "alice.near", "0x616c6963652e6e656172"],
+                [
+                    "injective-1",
+                    "inj1dg6tm62uup53wn2kn97caeqfwt0sukx3qjk8rw",
+                    "0x696e6a31646736746d36327575703533776e326b6e3937636165716677743073756b7833716a6b387277",
+                ],
+                ["0x1.icon", `hx${"12".repeat(20)}`, `0x00${"12".repeat(20)}`],
+                [
+                    "stacks",
+                    "SP3031RGK734636C8KGW2Y76TEQBTVX59Q472EQH0",
+                    "0x0516c030e21338c86199889c382f1cda75d7adf4a9b9",
+                ],
+                ["hedera", `0x${"22".repeat(20)}`, `0x${"22".repeat(20)}`],
+                [
+                    "bitcoin",
+                    "BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ",
+                    `0x${Buffer.from("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq").toString("hex")}`,
+                ],
+            ];
+            for (const [chain, address, bytes] of vectors) {
+                expect(encodeSodaxRecipient(chain, address)).toBe(bytes);
+            }
+        });
+
+        it("refuses recipients with a bad checksum or an unknown encoding", () => {
+            expect(() =>
+                encodeSodaxRecipient("stellar", "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVA"),
+            ).toThrow(/checksum/);
+            expect(() => encodeSodaxRecipient("stacks", "SP3031RGK734636C8KGW2Y76TEQBTVX59Q472EQH1")).toThrow(
+                /checksum/,
+            );
+            expect(() => encodeSodaxRecipient("solana", "abc")).toThrow(/Solana/);
+            expect(() => encodeSodaxRecipient("tron", "T1")).toThrow(/cannot be verified/);
+        });
+
+        it("accepts the live API calldata shape and the allowlisted contract", () => {
+            const expected = {
+                srcChainKey: "0x2105.base",
+                dstChainKey: "0xa4b1.arbitrum",
+                inputToken: BASE_USDC,
+                inputAmount: 10000000n,
+                minOutputAmount: 9893613n,
+                deadline: 1794813264n,
+                srcAddress: WALLET,
+                dstAddress: WALLET,
+            };
+            expect(assertTradeTx({ to: ASSET_MANAGER.toLowerCase(), data: TRADE_DATA }, expected)).toBe(ASSET_MANAGER);
+            expect(() =>
+                assertTradeTx({ to: ASSET_MANAGER, data: TRADE_DATA }, { ...expected, srcChainKey: "nowhere" }),
+            ).toThrow(/No known SODAX trade contract/);
+        });
+
+        it("parses Retry-After in seconds or as a date", () => {
+            expect(parseRetryAfter("3")).toBe(3000);
+            expect(parseRetryAfter(new Date(Date.now() - 1000).toUTCString())).toBe(0);
+            expect(parseRetryAfter("soon")).toBeUndefined();
+            expect(parseRetryAfter(null)).toBeUndefined();
         });
 
         it("rejects approvals that are not ERC20 approve calls", () => {
@@ -311,7 +452,7 @@ describe("SODAX plugin", () => {
             });
             expect(mock.sendTransaction).toHaveBeenNthCalledWith(2, {
                 to: ASSET_MANAGER,
-                data: "0xc6b4180b",
+                data: TRADE_DATA,
                 value: 0n,
             });
             expect(mock.read).toHaveBeenCalledWith(
@@ -341,13 +482,10 @@ describe("SODAX plugin", () => {
             useRoutes({
                 ...defaultRoutes(),
                 "POST /allowance/check": { body: { valid: true } },
-                "POST /intents": {
-                    body: {
-                        tx: { from: WALLET, to: ASSET_MANAGER, value: "0", data: "0xc6b4180b" },
-                        intent: { ...INTENT, minOutputAmount: "9943581" },
-                        relayData: { address: INTENT.creator, payload: "0x1234" },
-                    },
-                },
+                "POST /intents": intentsRoute(tradeData({ minOutputAmount: 9943581n }), {
+                    ...INTENT,
+                    minOutputAmount: "9943581",
+                }),
             });
             await trade(OPTIONS, mock.wallet, { ...args, slippageBps: 50 });
             expect(bodyOf(fetchMock, "/intents").minOutputAmount).toBe("9943581");
@@ -360,22 +498,22 @@ describe("SODAX plugin", () => {
             expect(fetchMock.mock.calls.some(([url]) => (url as string).endsWith("/approve"))).toBe(false);
         });
 
+        const NATIVE_TRADE_DATA = tradeData({ token: NATIVE, amount: 1000000000000000n });
+
         it("sends native value and skips allowance checks for the native asset", async () => {
             useRoutes({
                 ...defaultRoutes(),
-                "POST /intents": {
-                    body: {
-                        tx: { from: WALLET, to: ASSET_MANAGER, value: "1000000000000000", data: "0xc6b4180b" },
-                        intent: { ...INTENT, inputAmount: "1000000000000000" },
-                        relayData: { address: INTENT.creator, payload: "0x1234" },
-                    },
-                },
+                "POST /intents": intentsRoute(
+                    NATIVE_TRADE_DATA,
+                    { ...INTENT, inputAmount: "1000000000000000" },
+                    { value: "1000000000000000" },
+                ),
             });
             await trade(OPTIONS, mock.wallet, { ...args, inputToken: "ETH", amount: "0.001" });
             expect(mock.sendTransaction).toHaveBeenCalledTimes(1);
             expect(mock.sendTransaction).toHaveBeenCalledWith({
                 to: ASSET_MANAGER,
-                data: "0xc6b4180b",
+                data: NATIVE_TRADE_DATA,
                 value: 1000000000000000n,
             });
             expect(fetchMock.mock.calls.some(([url]) => (url as string).includes("/allowance"))).toBe(false);
@@ -389,6 +527,13 @@ describe("SODAX plugin", () => {
         });
 
         it("passes the destination address for Solana", async () => {
+            useRoutes({
+                ...defaultRoutes(),
+                "POST /intents": intentsRoute(tradeData({ dstChain: 1n, dstAddress: SOLANA_RECIPIENT_BYTES }), {
+                    ...INTENT,
+                    dstAddress: SOLANA_RECIPIENT_BYTES,
+                }),
+            });
             await trade(OPTIONS, mock.wallet, {
                 ...args,
                 destinationChainKey: "solana",
@@ -400,7 +545,7 @@ describe("SODAX plugin", () => {
             });
         });
 
-        it("refuses an approval for a different spender", async () => {
+        it("refuses an approval whose spender is not the allowlisted SODAX contract", async () => {
             useRoutes({
                 ...defaultRoutes(),
                 "POST /approve": {
@@ -439,13 +584,7 @@ describe("SODAX plugin", () => {
         it("refuses a trade transaction from another address", async () => {
             useRoutes({
                 ...defaultRoutes(),
-                "POST /intents": {
-                    body: {
-                        tx: { from: ASSET_MANAGER, to: ASSET_MANAGER, value: "0", data: "0xc6b4180b" },
-                        intent: INTENT,
-                        relayData: { address: INTENT.creator, payload: "0x1234" },
-                    },
-                },
+                "POST /intents": intentsRoute(TRADE_DATA, INTENT, { from: ASSET_MANAGER }),
             });
             await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(/not from the wallet address/);
             expect(mock.sendTransaction).not.toHaveBeenCalled();
@@ -454,13 +593,7 @@ describe("SODAX plugin", () => {
         it("refuses a token trade transaction that sends native value", async () => {
             useRoutes({
                 ...defaultRoutes(),
-                "POST /intents": {
-                    body: {
-                        tx: { from: WALLET, to: ASSET_MANAGER, value: "5", data: "0xc6b4180b" },
-                        intent: INTENT,
-                        relayData: { address: INTENT.creator, payload: "0x1234" },
-                    },
-                },
+                "POST /intents": intentsRoute(TRADE_DATA, INTENT, { value: "5" }),
             });
             await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(/does not match the expected 0/);
             expect(mock.sendTransaction).not.toHaveBeenCalled();
@@ -488,14 +621,24 @@ describe("SODAX plugin", () => {
             expect(mock.sendTransaction).toHaveBeenCalledTimes(1);
         });
 
-        it("waits for the approval to show up onchain when the wallet does not report a status", async () => {
+        it("waits for the approval onchain and does not relay an unconfirmed trade when the wallet reports no status", async () => {
             mock.sendTransaction.mockImplementation(async (tx: { data: string }) => ({
                 hash: tx.data.startsWith("0x095ea7b3") ? APPROVE_HASH : TX_HASH,
             }));
             mock.read.mockResolvedValueOnce({ value: 0n }).mockResolvedValue({ value: 10000000n });
-            await trade(OPTIONS, mock.wallet, args);
+            const result = await trade(OPTIONS, mock.wallet, args);
             expect(mock.read).toHaveBeenCalledTimes(2);
             expect(mock.sendTransaction).toHaveBeenCalledTimes(2);
+            expect(result).toMatchObject({ status: "sent_not_relayed", txHash: TX_HASH });
+            expect(result.message).toContain("Do NOT call sodax_trade again");
+            expect(fetchMock.mock.calls.some(([url]) => (url as string).endsWith("/submit-tx"))).toBe(false);
+        });
+
+        it("treats any wallet status other than success as a failure", async () => {
+            useRoutes({ ...defaultRoutes(), "POST /allowance/check": { body: { valid: true } } });
+            mock.sendTransaction.mockResolvedValueOnce({ hash: TX_HASH, status: "failure" });
+            await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(/reverted \(status failure\)/);
+            expect(fetchMock.mock.calls.some(([url]) => (url as string).endsWith("/submit-tx"))).toBe(false);
         });
 
         it("does not send the trade when the approval never shows up onchain", async () => {
@@ -541,6 +684,52 @@ describe("SODAX plugin", () => {
             expect(fetchMock.mock.calls.filter(([url]) => (url as string).endsWith("/submit-tx"))).toHaveLength(2);
         });
 
+        const submitCalls = () => fetchMock.mock.calls.filter(([url]) => (url as string).endsWith("/submit-tx"));
+
+        it("does not retry the hand-off on a client error", async () => {
+            useRoutes({
+                ...defaultRoutes(),
+                "POST /allowance/check": { body: { valid: true } },
+                "POST /submit-tx": { status: 400, body: { message: "bad request" } },
+            });
+            const result = await trade({ ...OPTIONS, submitAttempts: 5 }, mock.wallet, args);
+            expect(result).toMatchObject({ status: "sent_not_relayed", txHash: TX_HASH });
+            expect(submitCalls()).toHaveLength(1);
+        });
+
+        it("treats a 200 hand-off answer with success false as a failure", async () => {
+            useRoutes({
+                ...defaultRoutes(),
+                "POST /allowance/check": { body: { valid: true } },
+                "POST /submit-tx": { body: { success: false, message: "rejected" } },
+            });
+            const result = await trade({ ...OPTIONS, submitAttempts: 5 }, mock.wallet, args);
+            expect(result).toMatchObject({ status: "sent_not_relayed" });
+            expect(result.message).toContain("rejected");
+            expect(submitCalls()).toHaveLength(1);
+        });
+
+        it("honors Retry-After on a 503 hand-off answer", async () => {
+            useRoutes({ ...defaultRoutes(), "POST /allowance/check": { body: { valid: true } } });
+            const realFetch = fetchMock.getMockImplementation();
+            let calls = 0;
+            fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+                if (url.endsWith("/submit-tx") && calls++ === 0) {
+                    return {
+                        ok: false,
+                        status: 503,
+                        headers: new Headers({ "retry-after": "0" }),
+                        text: async () => JSON.stringify({ message: "busy" }),
+                    };
+                }
+                return realFetch?.(url, init);
+            });
+            // A 60 s backoff would time the test out; Retry-After: 0 must win.
+            const result = await trade({ ...OPTIONS, submitRetryDelayMs: 60_000 }, mock.wallet, args);
+            expect(calls).toBe(2);
+            expect(result.status).toBe("submitted");
+        });
+
         it("refuses a wallet result without an onchain hash", async () => {
             useRoutes({ ...defaultRoutes(), "POST /allowance/check": { body: { valid: true } } });
             mock.sendTransaction.mockResolvedValueOnce({ hash: "" });
@@ -560,13 +749,7 @@ describe("SODAX plugin", () => {
             it(`refuses an intent with a different ${field}`, async () => {
                 useRoutes({
                     ...defaultRoutes(),
-                    "POST /intents": {
-                        body: {
-                            tx: { from: WALLET, to: ASSET_MANAGER, value: "0", data: "0xc6b4180b" },
-                            intent: { ...INTENT, [field]: value },
-                            relayData: { address: INTENT.creator, payload: "0x1234" },
-                        },
-                    },
+                    "POST /intents": intentsRoute(TRADE_DATA, { ...INTENT, [field]: value }),
                 });
                 await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(
                     new RegExp(`does not match the request: ${field}`),
@@ -574,6 +757,80 @@ describe("SODAX plugin", () => {
                 expect(mock.sendTransaction).not.toHaveBeenCalled();
             });
         }
+
+        it("refuses a trade transaction to a contract that is not the SODAX asset manager", async () => {
+            useRoutes({ ...defaultRoutes(), "POST /intents": intentsRoute(TRADE_DATA, INTENT, { to: ATTACKER }) });
+            await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(/not the SODAX contract/);
+            expect(mock.sendTransaction).not.toHaveBeenCalled();
+        });
+
+        it("sends no approval when the trade transaction targets another contract", async () => {
+            useRoutes({
+                ...defaultRoutes(),
+                "POST /intents": intentsRoute(TRADE_DATA, INTENT, { to: ATTACKER }),
+                "POST /approve": {
+                    body: { tx: { from: WALLET, to: BASE_USDC, value: "0", data: approveData(ATTACKER, 10000000n) } },
+                },
+            });
+            await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(/not the SODAX contract/);
+            expect(mock.sendTransaction).not.toHaveBeenCalled();
+            expect(fetchMock.mock.calls.some(([url]) => (url as string).endsWith("/approve"))).toBe(false);
+        });
+
+        for (const [name, fixture, error] of [
+            ["input amount", { amount: 1n, intentAmount: 10000000n }, /input amount/],
+            ["intent input amount", { intentAmount: 1n }, /intent input amount/],
+            ["recipient", { dstAddress: ATTACKER }, /recipient/],
+            ["input token", { token: ARB_USDC }, /input token/],
+            ["minimum output", { minOutputAmount: 1n }, /minimum output amount/],
+            ["destination network", { dstChain: 1n }, /destination network/],
+            ["sender", { srcAddress: ATTACKER }, /sender/],
+            ["hub approval spender", { hubSpender: ATTACKER }, /hub approval/],
+            ["hub call target", { hubTarget: ATTACKER }, /hub intents call/],
+        ] as const) {
+            it(`refuses trade calldata with a tampered ${name}`, async () => {
+                useRoutes({ ...defaultRoutes(), "POST /intents": intentsRoute(tradeData(fixture)) });
+                await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(error);
+                expect(mock.sendTransaction).not.toHaveBeenCalled();
+            });
+        }
+
+        it("refuses calldata that is not a SODAX create-intent call", async () => {
+            useRoutes({ ...defaultRoutes(), "POST /intents": intentsRoute(approveData(ATTACKER, 1n)) });
+            await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(/could not be decoded/);
+            expect(mock.sendTransaction).not.toHaveBeenCalled();
+        });
+
+        it("refuses destinations whose recipient encoding cannot be verified", async () => {
+            await expect(
+                trade(OPTIONS, mock.wallet, {
+                    ...args,
+                    destinationChainKey: "tron",
+                    destinationAddress: `T${"1".repeat(33)}`,
+                }),
+            ).rejects.toThrow(/cannot be verified/);
+            expect(fetchMock).not.toHaveBeenCalled();
+        });
+
+        it("trades from Sonic, where the transaction calls the hub intents contract directly", async () => {
+            const SONIC_USDC = "0x29219dd400f2Bf60E5a23d13Be72B486D4038894";
+            const data = createIntentData({ srcChain: 146n, inputToken: SONIC_USDC });
+            useRoutes({
+                ...defaultRoutes(),
+                "GET /tokens/sonic": { body: [{ symbol: "USDC", decimals: 6, address: SONIC_USDC }] },
+                "POST /intents": intentsRoute(data, INTENT, { to: HUB_INTENTS }),
+                "POST /approve": {
+                    body: {
+                        tx: { from: WALLET, to: SONIC_USDC, value: "0", data: approveData(HUB_INTENTS, 10000000n) },
+                    },
+                },
+            });
+            const sonic = mockWallet(146);
+            sonic.sendTransaction.mockImplementation(async () => ({ hash: TX_HASH, status: "success" }));
+            const result = await trade(OPTIONS, sonic.wallet, args);
+            expect(result.status).toBe("submitted");
+            expect(sonic.sendTransaction).toHaveBeenLastCalledWith({ to: HUB_INTENTS, data, value: 0n });
+        });
 
         it("does not submit a reverted trade transaction", async () => {
             useRoutes({ ...defaultRoutes(), "POST /allowance/check": { body: { valid: true } } });

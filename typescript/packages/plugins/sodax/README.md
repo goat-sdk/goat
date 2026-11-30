@@ -41,9 +41,24 @@ const tools = await getOnChainTools({
 1. `sodax_get_supported_tokens`: lists the tokens SODAX can trade on a network (symbol, name, address, decimals). Defaults to the wallet's network; pass a SODAX chain key such as `solana` or `0xa4b1.arbitrum`, or `all`.
 2. `sodax_get_quote`: quotes a trade from the wallet's network to a destination network, e.g. 10 USDC on Base to USDC on Solana. Tokens by symbol or address, amounts in whole units. Read-only.
 3. `sodax_trade`: builds the trade intent through the SODAX API, sends an ERC20 approval first when the allowance is too low, sends the intent transaction from the wallet and hands it to SODAX for relaying. A solver then fills it on the destination network. The minimum output is the quote minus `slippageBps` (default 100 = 1%) and intents expire after 5 minutes. `destinationAddress` defaults to the wallet address for EVM destinations and is required for non-EVM destinations and Hedera.
-4. `sodax_get_trade_status`: reports whether a trade is still in progress, `solved` (filled on the destination network) or `failed`, from the source transaction hash returned by `sodax_trade`.
+4. `sodax_get_trade_status`: reports whether a trade is still in progress, `solved` or `failed`, from the source transaction hash returned by `sodax_trade`. `solved` means a solver filled the intent; funds on the destination network can take a few minutes to arrive.
 
-Before sending anything, the plugin checks what the API built: each transaction must come from the wallet, the intent transaction must carry the expected native value, an approval may only approve the exact input amount of the input token to the contract that receives the intent transaction, and the returned intent must match the requested sender, recipient (for EVM destinations), input amount, minimum output, deadline and solver. If handing a sent trade to SODAX keeps failing, `sodax_trade` still returns the transaction hash and tells the agent not to trade again.
+### What `sodax_trade` checks before the wallet signs
+
+- **Contract allowlist.** The intent transaction must call the SODAX contract of the source network: the asset manager from the official `@sodax/types` config (e.g. `0x348B…7Bc3` on Base, Arbitrum, Optimism, BNB Chain and Polygon), or the hub intents contract `0x6382…96ef` on Sonic. Any other `to` is refused. An approval must name that same contract as spender, approve exactly the input amount of the input token and send no native value.
+- **Calldata.** The plugin decodes the intent transaction with the SODAX contract ABIs (`transfer(address,bytes,uint256,bytes)`, selector `0xc6b4180b`, and the nested hub `createIntent` call; `createIntent` directly on Sonic) and checks that it moves exactly the requested input token and amount, and that the intent carries the requested input amount, minimum output, deadline, source and destination network, sender and recipient, `allowPartialFill: false`, no solver restriction and no extra data. Recipients are encoded the way the SODAX SDK does for EVM networks, Hedera, Solana, Sui, Stellar (`G…` accounts), Stacks (standard principals), ICON, NEAR, Injective and Bitcoin; trades to other networks are refused because the recipient cannot be checked.
+- **Native value and sender.** Each transaction must come from the wallet, and the intent transaction must carry exactly the native input amount (zero for ERC20 input).
+- **Intent echo.** The intent object the API returns for relaying must match the request too.
+
+Not checked: the hub representation of the output token, which would need SODAX's hub asset map. The output token sent to the API comes from the SODAX token list.
+
+### Wallets
+
+`sodax_trade` needs a wallet that waits for each transaction's receipt and reports its status, such as the viem wallet (`@goat-sdk/wallet-viem`). A trade is handed to SODAX (`POST /submit-tx`) only after the wallet reports that the intent transaction succeeded. With a wallet that returns without a status (e.g. Safe, where the hash can be a proposal rather than an onchain transaction), the approval is confirmed by reading the allowance onchain, but the intent transaction is not handed to SODAX: the tool returns `status: "sent_not_relayed"` with the hash.
+
+### Hand-off retries
+
+`POST /submit-tx` is idempotent, so it is retried with backoff on rate limits (429), server errors (5xx) and network errors, honoring `Retry-After`. Other errors, and a `200` answer with `success: false`, fail at once. If the hand-off does not succeed, `sodax_trade` returns `status: "sent_not_relayed"` with the transaction hash and tells the agent not to trade again.
 
 ## Networks
 

@@ -13,6 +13,32 @@ export interface SodaxRequestOptions {
 }
 
 /**
+ * An HTTP error from the SODAX API.
+ */
+export class SodaxApiError extends Error {
+    constructor(
+        message: string,
+        /** HTTP status code. */
+        readonly status: number,
+        /** Delay the server asked for with `Retry-After`, in milliseconds. */
+        readonly retryAfterMs?: number,
+    ) {
+        super(message);
+        this.name = "SodaxApiError";
+    }
+}
+
+/**
+ * Parses a `Retry-After` header (seconds or an HTTP date) into milliseconds.
+ */
+export function parseRetryAfter(value: string | null | undefined): number | undefined {
+    if (!value) return undefined;
+    if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1000;
+    const date = Date.parse(value);
+    return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+}
+
+/**
  * Sends a request to the SODAX Swaps API and returns the parsed JSON body.
  *
  * @param options - Base URL and optional API key.
@@ -50,7 +76,11 @@ export async function sodaxRequest<T>(options: SodaxRequestOptions, path: string
             json && typeof json === "object" && "message" in json
                 ? String((json as { message: unknown }).message)
                 : text.slice(0, 200);
-        throw new Error(`SODAX API ${route} returned ${response.status}: ${message}`);
+        throw new SodaxApiError(
+            `SODAX API ${route} returned ${response.status}: ${message}`,
+            response.status,
+            parseRetryAfter(response.headers?.get?.("retry-after")),
+        );
     }
     if (json === undefined) {
         throw new Error(`SODAX API ${route} returned a non-JSON response`);
@@ -162,11 +192,11 @@ export function assertTxFromWallet(tx: SodaxEvmTx | undefined, walletAddress: st
 
 /**
  * Checks that an approval built by the SODAX API approves exactly the expected amount of the
- * input token to the contract that receives the trade transaction, and sends no native value.
+ * input token to the SODAX contract of the source network, and sends no native value.
  *
  * @param tx - The unsigned approval transaction.
  * @param tokenAddress - The input token address.
- * @param spender - The `to` address of the create-intent transaction.
+ * @param spender - The SODAX contract of the source network, from `SODAX_TRADE_CONTRACTS`.
  * @param expectedAmount - The allowance the transaction must set.
  */
 export function assertApprovalTx(tx: SodaxEvmTx, tokenAddress: string, spender: string, expectedAmount: bigint): void {

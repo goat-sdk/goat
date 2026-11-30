@@ -32,7 +32,7 @@ export class SodaxService {
     @Tool({
         name: "sodax_trade",
         description:
-            "Execute a cross-network trade through SODAX from the wallet's current network, e.g. USDC on Base to SOL on Solana. Creates a trade intent onchain that a solver fills on the destination network. May send an ERC20 approval first. The wallet pays gas on the current network. destinationAddress is required for non-EVM destinations such as Solana and for Hedera, and defaults to the wallet address otherwise. Always get a quote first, show it to the user and ask for confirmation before trading. Settlement is asynchronous: follow it with sodax_get_trade_status.",
+            "Execute a cross-network trade through SODAX from the wallet's current network, e.g. USDC on Base to SOL on Solana. Creates a trade intent onchain that a solver fills on the destination network. May send an ERC20 approval first. Needs a wallet that waits for transaction receipts (e.g. the viem wallet). The wallet pays gas on the current network. destinationAddress is required for non-EVM destinations such as Solana and for Hedera, and defaults to the wallet address otherwise. Always get a quote first, show it to the user and ask for confirmation before trading. Settlement is asynchronous: follow it with sodax_get_trade_status.",
     })
     async trade(walletClient: EVMWalletClient, parameters: TradeParameters) {
         return trade(this.options, walletClient, parameters);
@@ -41,7 +41,7 @@ export class SodaxService {
     @Tool({
         name: "sodax_get_trade_status",
         description:
-            "Check the status of a SODAX trade from the source transaction hash returned by sodax_trade. pending, relaying, relayed, posting_execution and posted_execution mean in progress; solved means filled on the destination network; failed means it did not complete.",
+            "Check the status of a SODAX trade from the source transaction hash returned by sodax_trade. pending, relaying, relayed, posting_execution and posted_execution mean in progress; failed means it did not complete; solved means: A solver filled the intent; funds on the destination network can take a few minutes to arrive.",
     })
     async getTradeStatus(walletClient: EVMWalletClient, parameters: GetTradeStatusParameters) {
         return getTradeStatus(this.options, walletClient, parameters);
