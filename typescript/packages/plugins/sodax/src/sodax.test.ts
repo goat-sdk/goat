@@ -887,7 +887,8 @@ describe("SODAX plugin", () => {
             fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
                 url.startsWith(SONIC_RPC) ? Promise.reject(new TypeError("fetch failed")) : routed?.(url, init),
             );
-            await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow();
+            await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow(/fetch failed|HTTP request failed/);
+            expect(fetchMock.mock.calls.some(([url]) => (url as string).startsWith(SONIC_RPC))).toBe(true);
             expect(mock.sendTransaction).not.toHaveBeenCalled();
         });
 
