@@ -12,6 +12,8 @@ export type SodaxPluginOptions = {
     apiKey?: string;
     /** Base URL of the SODAX Swaps API. Defaults to https://api.sodax.com/v1/swaps. */
     baseUrl?: string;
+    /** Sonic RPC URL used to read the wallet's SODAX hub wallet before trading. Defaults to https://rpc.soniclabs.com. */
+    sonicRpcUrl?: string;
 };
 
 export class SodaxPlugin extends PluginBase<EVMWalletClient> {
@@ -20,6 +22,7 @@ export class SodaxPlugin extends PluginBase<EVMWalletClient> {
             new SodaxService({
                 baseUrl: (options.baseUrl ?? SODAX_SWAPS_API_URL).replace(/\/+$/, ""),
                 apiKey: options.apiKey,
+                sonicRpcUrl: options.sonicRpcUrl,
             }),
         ]);
     }

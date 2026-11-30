@@ -872,6 +872,25 @@ describe("SODAX plugin", () => {
             );
         });
 
+        it("sends the hub wallet read to the configured sonicRpcUrl", async () => {
+            await expect(
+                trade({ ...OPTIONS, sonicRpcUrl: "https://sonic.example" }, mock.wallet, args),
+            ).rejects.toThrow();
+            expect(fetchMock.mock.calls.some(([url]) => (url as string).startsWith("https://sonic.example"))).toBe(
+                true,
+            );
+            expect(mock.sendTransaction).not.toHaveBeenCalled();
+        });
+
+        it("signs nothing when the Sonic RPC fails", async () => {
+            const routed = fetchMock.getMockImplementation();
+            fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+                url.startsWith(SONIC_RPC) ? Promise.reject(new TypeError("fetch failed")) : routed?.(url, init),
+            );
+            await expect(trade(OPTIONS, mock.wallet, args)).rejects.toThrow();
+            expect(mock.sendTransaction).not.toHaveBeenCalled();
+        });
+
         it("refuses tokens missing from the SODAX token list before building the intent", async () => {
             const unknown = "0x1234567890123456789012345678901234567890";
             useRoutes({
