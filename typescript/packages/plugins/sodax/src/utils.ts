@@ -33,7 +33,7 @@ export class SodaxApiError extends Error {
  */
 export function parseRetryAfter(value: string | null | undefined): number | undefined {
     if (!value) return undefined;
-    if (/^\d+$/.test(value.trim())) return Number(value.trim()) * 1000;
+    if (/^\d+(\.\d+)?$/.test(value.trim())) return Math.round(Number(value.trim()) * 1000);
     const date = Date.parse(value);
     return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
 }

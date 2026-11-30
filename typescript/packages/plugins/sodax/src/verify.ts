@@ -1,6 +1,8 @@
 import {
+    http,
     type Hex,
     bytesToHex,
+    createPublicClient,
     decodeAbiParameters,
     decodeFunctionData,
     erc20Abi,
@@ -10,11 +12,22 @@ import {
     sha256,
     stringToHex,
 } from "viem";
+import { sonic } from "viem/chains";
+import { SODAX_HUB_ASSETS } from "./hub-assets";
 
 /**
  * Intents contract on the SODAX hub (Sonic). Source: `solverConfig.intentsContract` in `@sodax/types`.
  */
 export const SODAX_HUB_INTENTS_CONTRACT = "0x6382D6ccD780758C5e8A6123c33ee8F4472F96ef";
+
+/** Hub wallet factory on Sonic. Source: `hubChainConfig.addresses.hubWallet` in `@sodax/types`. */
+export const SODAX_HUB_WALLET_FACTORY = "0xA0ed3047D358648F2C0583B415CffCA571FDB544";
+
+/** Wallet router on Sonic, for wallets on the hub. Source: `hubChainConfig.addresses.walletRouter` in `@sodax/types`. */
+export const SODAX_HUB_WALLET_ROUTER = "0xC67C3e55c665E78b25dc9829B3Aa5af47d914733";
+
+/** Public Sonic RPC, from `spokeChainConfig.sonic.rpcUrl` in `@sodax/types`. */
+export const SONIC_RPC_URL = "https://rpc.soniclabs.com";
 
 const ASSET_MANAGER_SHARED = "0x348BE44F63A458be9C1b13D6fD8e99048F297Bc3";
 const ASSET_MANAGER_ETHEREUM = "0x39E77f86C1B1f3fbAb362A82b49D2E86C09659B4";
@@ -210,13 +223,76 @@ export function encodeSodaxRecipient(chainKey: string, address: string): Hex {
             if (!/^(hx|cx)[0-9a-f]{40}$/.test(address)) throw new Error(`${address} is not an ICON address`);
             return `0x${address.startsWith("cx") ? "01" : "00"}${address.slice(2)}`;
         case "near":
+            if (!/^(?=.{2,64}$)([a-z0-9_-]+\.)*[a-z0-9_-]+$/.test(address)) {
+                throw new Error(`${address} is not a NEAR account ID`);
+            }
+            return stringToHex(address);
         case "injective-1":
+            if (!/^inj1[02-9ac-hj-np-z]{38}$/.test(address)) throw new Error(`${address} is not an Injective address`);
             return stringToHex(address);
         case "bitcoin":
+            if (
+                !/^(bc1[02-9ac-hj-np-z]{11,87}|BC1[02-9AC-HJ-NP-Z]{11,87}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/.test(
+                    address,
+                )
+            ) {
+                throw new Error(`${address} is not a Bitcoin address`);
+            }
             return stringToHex(/^bc1/i.test(address) ? address.toLowerCase() : address);
         default:
             throw new Error(`Recipients on ${chainKey} cannot be verified by this plugin, so trades to it are refused`);
     }
+}
+
+/**
+ * The hub token of a token, from the `@sodax/types` token list. Sonic tokens are their own hub token.
+ *
+ * @throws When the token is not in the list, since the intent could not be checked.
+ */
+export function getHubAsset(chainKey: string, tokenAddress: string): string {
+    if (chainKey === "sonic") return tokenAddress;
+    const key = EVM_RECIPIENT_CHAINS.has(chainKey) ? tokenAddress.toLowerCase() : tokenAddress;
+    const hubAsset = SODAX_HUB_ASSETS[chainKey]?.[key];
+    if (!hubAsset) {
+        throw new Error(
+            `Token ${tokenAddress} on ${chainKey} is not in the SODAX token list this plugin checks against, so it cannot be traded`,
+        );
+    }
+    return hubAsset;
+}
+
+const walletFactoryAbi = parseAbi(["function getDeployedAddress(uint256 chainId, bytes user) view returns (address)"]);
+const walletRouterAbi = parseAbi(["function getDeployedAddress(address user) view returns (address)"]);
+
+/**
+ * Reads the wallet's hub wallet on Sonic, where bridged funds are credited and which creates the
+ * intent, the way the SODAX SDK does (`EvmHubProvider.fetchUserHubWalletAddress`): the wallet
+ * factory for spoke networks, the wallet router for Sonic.
+ *
+ * @param rpcUrl - Sonic RPC URL.
+ */
+export async function fetchHubWallet(
+    srcChainKey: string,
+    walletAddress: string,
+    rpcUrl = SONIC_RPC_URL,
+): Promise<string> {
+    const client = createPublicClient({ chain: sonic, transport: http(rpcUrl) });
+    if (srcChainKey === "sonic") {
+        return client.readContract({
+            address: SODAX_HUB_WALLET_ROUTER,
+            abi: walletRouterAbi,
+            functionName: "getDeployedAddress",
+            args: [walletAddress as Hex],
+        });
+    }
+    const chainId = SODAX_INTENT_CHAIN_IDS[srcChainKey];
+    if (chainId === undefined) throw new Error(`No SODAX intent chain ID for ${srcChainKey}`);
+    return client.readContract({
+        address: SODAX_HUB_WALLET_FACTORY,
+        abi: walletFactoryAbi,
+        functionName: "getDeployedAddress",
+        args: [chainId, walletAddress.toLowerCase() as Hex],
+    });
 }
 
 /** What the create-intent transaction must do, taken from the trade request. */
@@ -225,6 +301,10 @@ export interface ExpectedTrade {
     dstChainKey: string;
     /** Input token address on the source network (`0x000…0` for the native asset). */
     inputToken: string;
+    /** Output token address on the destination network, as listed by SODAX. */
+    outputToken: string;
+    /** The wallet's hub wallet, from {@link fetchHubWallet}. */
+    hubWallet: string;
     inputAmount: bigint;
     minOutputAmount: bigint;
     deadline: bigint;
@@ -250,6 +330,7 @@ export function getTradeContract(srcChainKey: string): string {
 type Intent = {
     creator: string;
     inputToken: string;
+    outputToken: string;
     inputAmount: bigint;
     minOutputAmount: bigint;
     deadline: bigint;
@@ -270,14 +351,14 @@ function decodeCreateIntent(data: Hex): Intent {
 /**
  * Checks a create-intent transaction built by the SODAX API before it is signed: it must call the
  * SODAX contract of the source network, and the decoded calldata must move exactly the requested
- * input token and amount and create an intent with the requested amounts, deadline, networks,
- * sender and recipient.
+ * input token and amount to the wallet's own hub wallet and create an intent from that hub wallet
+ * with the hub tokens of the requested input and output, and the requested amounts, deadline,
+ * networks, sender and recipient.
  *
  * Spoke networks: `transfer(token, hubWallet, amount, data)` on the asset manager, where `data`
  * holds an optional `approve(intentsContract, amount)` and one `createIntent` on the hub.
  * Sonic: `createIntent` on the hub intents contract.
  *
- * Not checked: the hub representation of the output token, which needs SODAX's hub asset map.
  *
  * @returns The contract address, which is also the only spender an approval may name.
  * @throws When anything does not match.
@@ -296,19 +377,19 @@ export function assertTradeTx(tx: { to: string; data: string }, expected: Expect
     let intent: Intent;
     try {
         if (expected.srcChainKey === "sonic") {
+            // Sonic tokens are their own hub token, so the intent input token check below covers the input.
             intent = decodeCreateIntent(tx.data as Hex);
-            if (!sameAddress(intent.inputToken, expected.inputToken)) fail("input token");
         } else {
             const transfer = decodeFunctionData({ abi: assetManagerAbi, data: tx.data as Hex });
             const [token, hubWallet, amount, data] = transfer.args;
             if (!sameAddress(token, expected.inputToken)) fail("input token");
             if (amount !== expected.inputAmount) fail("input amount");
+            if (!sameAddress(hubWallet, expected.hubWallet)) fail("hub wallet");
             const [calls] = decodeAbiParameters(hubCallsParameters, data);
             if (calls.length < 1 || calls.length > 2) fail("hub calls");
             const [target, value, createIntentData] = calls[calls.length - 1];
             if (!sameAddress(target, SODAX_HUB_INTENTS_CONTRACT) || value !== 0n) fail("hub intents call");
             intent = decodeCreateIntent(createIntentData);
-            if (!sameAddress(hubWallet, intent.creator)) fail("hub wallet");
             if (calls.length === 2) {
                 const [approveTarget, approveValue, approveData] = calls[0];
                 const approve = decodeFunctionData({ abi: erc20Abi, data: approveData });
@@ -328,6 +409,13 @@ export function assertTradeTx(tx: { to: string; data: string }, expected: Expect
         throw new Error("SODAX trade calldata could not be decoded as a SODAX create-intent call");
     }
 
+    if (!sameAddress(intent.creator, expected.hubWallet)) fail("intent creator");
+    if (!sameAddress(intent.inputToken, getHubAsset(expected.srcChainKey, expected.inputToken))) {
+        fail("intent input token");
+    }
+    if (!sameAddress(intent.outputToken, getHubAsset(expected.dstChainKey, expected.outputToken))) {
+        fail("intent output token");
+    }
     if (intent.inputAmount !== expected.inputAmount) fail("intent input amount");
     if (intent.minOutputAmount !== expected.minOutputAmount) fail("minimum output amount");
     if (intent.deadline !== expected.deadline) fail("deadline");

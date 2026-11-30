@@ -35,6 +35,7 @@ const tools = await getOnChainTools({
 
 - `apiKey` (optional): a SODAX partner API key from the [partner portal](https://portal.sodax.com), sent as the `x-api-key` header. The public API accepts requests without a key today.
 - `baseUrl` (optional): override the API base URL (defaults to `https://api.sodax.com/v1/swaps`).
+- `sonicRpcUrl` (optional): Sonic RPC used to read the wallet's SODAX hub wallet before trading (defaults to `https://rpc.soniclabs.com`).
 
 ## Tools
 
@@ -46,19 +47,18 @@ const tools = await getOnChainTools({
 ### What `sodax_trade` checks before the wallet signs
 
 - **Contract allowlist.** The intent transaction must call the SODAX contract of the source network: the asset manager from the official `@sodax/types` config (e.g. `0x348B…7Bc3` on Base, Arbitrum, Optimism, BNB Chain and Polygon), or the hub intents contract `0x6382…96ef` on Sonic. Any other `to` is refused. An approval must name that same contract as spender, approve exactly the input amount of the input token and send no native value.
-- **Calldata.** The plugin decodes the intent transaction with the SODAX contract ABIs (`transfer(address,bytes,uint256,bytes)`, selector `0xc6b4180b`, and the nested hub `createIntent` call; `createIntent` directly on Sonic) and checks that it moves exactly the requested input token and amount, and that the intent carries the requested input amount, minimum output, deadline, source and destination network, sender and recipient, `allowPartialFill: false`, no solver restriction and no extra data. Recipients are encoded the way the SODAX SDK does for EVM networks, Hedera, Solana, Sui, Stellar (`G…` accounts), Stacks (standard principals), ICON, NEAR, Injective and Bitcoin; trades to other networks are refused because the recipient cannot be checked.
+- **Calldata.** The plugin decodes the intent transaction with the SODAX contract ABIs (`transfer(address,bytes,uint256,bytes)`, selector `0xc6b4180b`, and the nested hub calls: at most one `approve` of the input amount to the hub intents contract, then `createIntent` on it; `createIntent` directly on Sonic). It checks that the transaction moves exactly the requested input token and amount to the wallet's own hub wallet, and that the intent is created by that hub wallet with the hub tokens of the requested input and output and the requested input amount, minimum output, deadline, source and destination network, sender and recipient, `allowPartialFill: false`, no solver restriction and no extra data.
+- **Hub wallet and hub tokens.** The hub wallet is read from Sonic the way the SODAX SDK does (`getDeployedAddress` on the hub wallet factory, or on the wallet router for Sonic), so it does not come from the API. Hub tokens come from the `@sodax/types` token list bundled with the plugin; tokens missing from it are refused. Recipients are encoded the way the SODAX SDK does for EVM networks, Hedera, Solana, Sui, Stellar (`G…` accounts), Stacks (standard principals), ICON, NEAR, Injective and Bitcoin; trades to other networks are refused because the recipient cannot be checked.
 - **Native value and sender.** Each transaction must come from the wallet, and the intent transaction must carry exactly the native input amount (zero for ERC20 input).
 - **Intent echo.** The intent object the API returns for relaying must match the request too.
 
-Not checked: the hub representation of the output token, which would need SODAX's hub asset map. The output token sent to the API comes from the SODAX token list.
-
 ### Wallets
 
-`sodax_trade` needs a wallet that waits for each transaction's receipt and reports its status, such as the viem wallet (`@goat-sdk/wallet-viem`). A trade is handed to SODAX (`POST /submit-tx`) only after the wallet reports that the intent transaction succeeded. With a wallet that returns without a status (e.g. Safe, where the hash can be a proposal rather than an onchain transaction), the approval is confirmed by reading the allowance onchain, but the intent transaction is not handed to SODAX: the tool returns `status: "sent_not_relayed"` with the hash.
+`sodax_trade` needs a wallet that waits for each transaction's receipt and reports its status, such as the viem wallet (`@goat-sdk/wallet-viem`). A trade is handed to SODAX (`POST /submit-tx`) only after the wallet reports that the intent transaction succeeded. With a wallet that returns without a status (e.g. Safe, where the hash can be a proposal rather than an onchain transaction), the approval is confirmed by reading the allowance onchain, but the intent is not handed to SODAX: the tool returns `status: "sent_unconfirmed"` with what the wallet returned. If the wallet throws while sending the intent transaction (for example a receipt timeout after broadcast), the tool returns `status: "unknown_if_sent"`. Both tell the agent not to trade again.
 
 ### Hand-off retries
 
-`POST /submit-tx` is idempotent, so it is retried with backoff on rate limits (429), server errors (5xx) and network errors, honoring `Retry-After`. Other errors, and a `200` answer with `success: false`, fail at once. If the hand-off does not succeed, `sodax_trade` returns `status: "sent_not_relayed"` with the transaction hash and tells the agent not to trade again.
+`POST /submit-tx` is idempotent, so it is retried with backoff on rate limits (429), server errors (5xx) and network errors, honoring `Retry-After` up to 30 seconds (a longer one ends the retries). Other errors, and a `200` answer with `success: false`, fail at once. If the hand-off does not succeed, `sodax_trade` returns `status: "sent_not_relayed"` with the transaction hash and tells the agent not to trade again.
 
 ## Networks
 
