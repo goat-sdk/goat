@@ -2319,6 +2319,15 @@ importers:
         specifier: 'catalog:'
         version: 3.23.8
 
+  packages/plugins/valid8:
+    dependencies:
+      '@goat-sdk/core':
+        specifier: workspace:*
+        version: link:../../core
+      zod:
+        specifier: 'catalog:'
+        version: 3.23.8
+
   packages/plugins/velodrome:
     dependencies:
       '@goat-sdk/core':
