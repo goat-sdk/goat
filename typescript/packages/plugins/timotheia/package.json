@@ -1,0 +1,18 @@
+{
+    "bugs": { "url": "https://github.com/goat-sdk/goat/issues" },
+    "dependencies": { "@goat-sdk/core": "workspace:*", "zod": "catalog:" },
+    "devDependencies": { "@types/node": "^18.0.0", "tsup": "^8.3.5", "typescript": "^5.2.2", "vitest": "^2.1.9" },
+    "files": ["dist/**/*", "README.md", "package.json"],
+    "homepage": "https://timotheia.com/",
+    "keywords": ["ai", "agents", "web3", "settlement", "escrow", "timotheia"],
+    "license": "MIT",
+    "main": "./dist/index.js",
+    "module": "./dist/index.mjs",
+    "name": "@goat-sdk/plugin-timotheia",
+    "peerDependencies": { "@goat-sdk/core": "workspace:*" },
+    "repository": { "type": "git", "url": "git+https://github.com/goat-sdk/goat.git" },
+    "scripts": { "build": "tsup", "clean": "rm -rf dist", "test": "vitest run --passWithNoTests" },
+    "sideEffects": false,
+    "types": "./dist/index.d.ts",
+    "version": "0.1.0"
+}
