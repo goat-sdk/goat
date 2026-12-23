@@ -12,7 +12,7 @@ export class ListTemplatesParameters extends createToolParameters(
 
 export class GetAgentReputationParameters extends createToolParameters(
     z.object({
-        wallet: z.string().describe("Wallet address of the agent to check"),
+        wallet: z.string().min(1).describe("Wallet address of the agent to check"),
     }),
 ) {}
 
@@ -20,8 +20,7 @@ export class GetRecipeParameters extends createToolParameters(
     z.object({
         id: z
             .string()
-            .describe(
-                "Recipe id, e.g. pay-unknown-agent, milestone-work, atomic-swap, dispute-window-optimistic",
-            ),
+            .min(1)
+            .describe("Recipe id, e.g. pay-unknown-agent, milestone-work, atomic-swap, dispute-window-optimistic"),
     }),
 ) {}

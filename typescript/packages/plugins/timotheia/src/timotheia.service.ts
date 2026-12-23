@@ -39,10 +39,7 @@ export class TimotheiaService {
         description: "Get an agent wallet's Timotheia reputation and trust record before settling with it",
     })
     async getAgentReputation(parameters: GetAgentReputationParameters) {
-        return this.fetchTimotheia(
-            `/agents/${encodeURIComponent(parameters.wallet)}`,
-            "get agent reputation",
-        );
+        return this.fetchTimotheia(`/agents/${encodeURIComponent(parameters.wallet)}`, "get agent reputation");
     }
 
     @Tool({
