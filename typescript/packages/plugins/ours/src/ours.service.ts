@@ -5,7 +5,7 @@ import {
     GetMarketParameters,
 } from "./parameters";
 
-const DEFAULT_MCP_URL = "https://devapi.ours.meme/api/mcp";
+const DEFAULT_MCP_URL = "https://api.ours.meme/api/mcp";
 
 export class OursService {
     private readonly mcpUrl: string;
